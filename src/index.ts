@@ -49,7 +49,11 @@ export default async function (pi: ExtensionAPI) {
   });
 
   // Events
+  // onSessionStart marks the fresh session so any in-flight async work from a
+  // previous session can detect it is stale (see EventManager). The warning
+  // notifications are only for the initial startup.
   pi.on("session_start", (event: SessionStartEvent, ctx: ExtensionContext) => {
+    eventManager.onSessionStart();
     if (event.reason !== "startup") return;
     for (const error of serverManager.getErrors())
       ctx.ui.notify(error, "error");

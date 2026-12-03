@@ -16,6 +16,9 @@ import { ServerManager } from "./server";
 import type { CompletionTracker } from "./completionTracker";
 import type { SettingsService } from "../settings/settings";
 
+/** Matches the message pi throws on captured ctx/pi after a session replacement. */
+const STALE_CTX_PREFIX = "This extension ctx is stale";
+
 /**
  * `/models` subcommand completions. Module-level so
  * {@link CommandManager.getArgumentCompletions} doesn't rebuild the
@@ -106,6 +109,23 @@ export class CommandManager {
    * @param pi The Pi extension API
    */
   async handleCommand(
+    args: string,
+    ctx: ExtensionCommandContext,
+    pi: ExtensionAPI,
+  ) {
+    try {
+      await this.dispatch(args, ctx, pi);
+    } catch (err) {
+      // Session was replaced while the menu/command was awaiting; the
+      // captured ctx/pi are stale afterwards and nothing useful can be done
+      // in this frame. Swallow the known stale-ctx error only.
+      if (err instanceof Error && err.message.startsWith(STALE_CTX_PREFIX))
+        return;
+      throw err;
+    }
+  }
+
+  private async dispatch(
     args: string,
     ctx: ExtensionCommandContext,
     pi: ExtensionAPI,

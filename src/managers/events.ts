@@ -25,12 +25,38 @@ import { InflightTracker } from "./inflightTracker";
 import { SSEClient } from "../sse/client";
 
 export class EventManager {
+  /**
+   * Bumped on every session_start/session_shutdown so async work can detect
+   * that the session it was started in has been replaced. Pi passes fresh
+   * ctx/pi to handlers, but async work that crosses a session replacement
+   * must not use the (now stale) objects — those throw. Plain data (this
+   * generation counter) is session-safe.
+   */
+  private sessionGeneration = 0;
+  private sessionActive = true;
+
   constructor(
     private readonly serverManager: ServerManager,
     private readonly settings: SettingsService,
     public readonly inflightTracker: InflightTracker,
     private readonly completionTracker: CompletionTracker,
   ) {}
+
+  /** Marks the start of a fresh session. Called on session_start. */
+  onSessionStart(): void {
+    this.sessionGeneration++;
+    this.sessionActive = true;
+  }
+
+  /**
+   * Returns true when the captured generation is still the live session.
+   * Captured once at the start of async work; reused after any await.
+   *
+   * @param generation — generation captured at work start
+   */
+  private isCurrentSession(generation: number): boolean {
+    return this.sessionActive && generation === this.sessionGeneration;
+  }
 
   /**
    * Reacts to a new model event triggered by Pi
@@ -96,16 +122,27 @@ export class EventManager {
     ctx: ExtensionContext,
     pi: ExtensionAPI,
   ): Promise<void> {
+    // Session-safe guard: the await below can cross a session replacement,
+    // after which ctx/pi are stale and throw.
+    const generation = this.sessionGeneration;
+    const isCurrent = () => this.isCurrentSession(generation);
+
     ctx.ui.notify(unloadingModel(model.name), "info");
 
     try {
       await model.unload();
-      ctx.ui.notify(unloadedModel(model.name), "info");
+      if (isCurrent()) ctx.ui.notify(unloadedModel(model.name), "info");
     } catch (err) {
-      ctx.ui.notify(errorMessage(err), "error");
+      if (isCurrent()) ctx.ui.notify(errorMessage(err), "error");
     } finally {
       // Re-scan providers so the model registry reflects the new state
-      await this.serverManager.update(pi);
+      if (isCurrent()) {
+        try {
+          await this.serverManager.update(pi);
+        } catch {
+          // Session went stale between the guard and this await — ignore.
+        }
+      }
     }
   }
 
@@ -115,6 +152,8 @@ export class EventManager {
    * no longer tracks.
    */
   onSessionShutdown(): void {
+    this.sessionGeneration++;
+    this.sessionActive = false;
     SSEClient.disconnectAll();
   }
 
@@ -168,8 +207,14 @@ export class EventManager {
 
     if (!serverModel) return payload;
 
+    // Session-safe guard: the auto-load await below can cross a session
+    // replacement; ctx/pi are stale afterwards and throw.
+    const generation = this.sessionGeneration;
+
     // Auto-load if enabled and model is unloaded
     await this.autoLoadIfNeeded(serverModel, ctx, pi);
+
+    if (!this.isCurrentSession(generation)) return payload;
 
     // Retrieve pi's current thinking level, so we can setup a budget
     const level =
@@ -212,13 +257,19 @@ export class EventManager {
     ctx: ExtensionContext,
     pi: ExtensionAPI,
   ): Promise<void> {
+    // Session-safe guard: the await below can cross a session replacement,
+    // after which ctx/pi are stale and throw.
+    const generation = this.sessionGeneration;
+    const isCurrent = () => this.isCurrentSession(generation);
+
     ctx.ui.notify(unloadingModel(model.name), "info");
 
     try {
       await model.unload();
+      if (!isCurrent()) return;
       ctx.ui.notify(unloadedModel(model.name), "info");
     } catch (err) {
-      ctx.ui.notify(errorMessage(err), "error");
+      if (isCurrent()) ctx.ui.notify(errorMessage(err), "error");
       return;
     }
 
@@ -242,55 +293,77 @@ export class EventManager {
     ctx: ExtensionContext,
     pi: ExtensionAPI,
   ): Promise<void> {
+    // Capture the session generation up front. All work below may cross a
+    // session replacement (resume/reload/new session); the captured ctx/pi
+    // become stale afterwards and throw, so every session-bound step is
+    // gated on this generation.
+    const generation = this.sessionGeneration;
+    const isCurrent = () => this.isCurrentSession(generation);
+
     this.inflightTracker.inflightModel = model;
     this.inflightTracker.inflightModels.add(model);
 
-    const server = this.serverManager.getServer(model);
-    const hasSSE = server?.sseManager && (await server.sseManager.probeSSE());
     let cleanupProgress = () => {};
     let heartbeat: ReturnType<typeof setInterval> | null = null;
 
-    if (hasSSE) {
-      // Initial notification + SSE progress events
-      ctx.ui.notify(loadingModelPolling(model.name, 0), "info");
-      cleanupProgress = server.sseManager.subscribeToProgress(
-        model.id,
-        (percentage, stage) => {
-          ctx.ui.notify(
-            loadingModelProgress(model.name, percentage, stage),
-            "info",
-          );
-        },
-      );
-    } else {
-      // Fallback: periodic elapsed-time updates when SSE progress is unavailable
-      const startedAt = Date.now();
-      const interval = await this.settings.resolvePollingInterval();
-      ctx.ui.notify(loadingModelPolling(model.name, 0), "info");
-      heartbeat = setInterval(() => {
-        const seconds = Math.round((Date.now() - startedAt) / 1000);
-        ctx.ui.notify(loadingModelPolling(model.name, seconds), "info");
-      }, interval);
-    }
-
-    // Execute the loading process
-    const loadPromise = (async () => {
-      await model.load();
-
-      ctx.ui.notify(modelReady(model.name), "info");
-
-      // Switch the loaded model in Pi's registry
-      const { serverId } = model;
-      const piModel = ctx.modelRegistry.find(serverId, model.id);
-      if (piModel) await pi.setModel(piModel);
-    })();
-
-    this.inflightTracker.inflightPromise = loadPromise;
-
     try {
-      await loadPromise;
-    } catch (err) {
-      ctx.ui.notify(errorMessage(err), "error");
+      const server = this.serverManager.getServer(model);
+      const hasSSE = server?.sseManager && (await server.sseManager.probeSSE());
+
+      if (!isCurrent()) return; // session replaced while probing
+
+      if (hasSSE) {
+        // Initial notification + SSE progress events
+        ctx.ui.notify(loadingModelPolling(model.name, 0), "info");
+        cleanupProgress = server.sseManager.subscribeToProgress(
+          model.id,
+          (percentage, stage) => {
+            if (!isCurrent()) return;
+            ctx.ui.notify(
+              loadingModelProgress(model.name, percentage, stage),
+              "info",
+            );
+          },
+        );
+      } else {
+        // Fallback: periodic elapsed-time updates when SSE progress is unavailable
+        const startedAt = Date.now();
+        const interval = await this.settings.resolvePollingInterval();
+
+        if (!isCurrent()) return;
+
+        ctx.ui.notify(loadingModelPolling(model.name, 0), "info");
+        heartbeat = setInterval(() => {
+          if (!isCurrent()) {
+            clearInterval(heartbeat ?? 0);
+            return;
+          }
+          const seconds = Math.round((Date.now() - startedAt) / 1000);
+          ctx.ui.notify(loadingModelPolling(model.name, seconds), "info");
+        }, interval);
+      }
+
+      // Execute the loading process
+      const loadPromise = (async () => {
+        await model.load();
+
+        if (!isCurrent()) return; // session replaced during load
+
+        ctx.ui.notify(modelReady(model.name), "info");
+
+        // Switch the loaded model in Pi's registry
+        const { serverId } = model;
+        const piModel = ctx.modelRegistry.find(serverId, model.id);
+        if (piModel) await pi.setModel(piModel);
+      })();
+
+      this.inflightTracker.inflightPromise = loadPromise;
+
+      try {
+        await loadPromise;
+      } catch (err) {
+        if (isCurrent()) ctx.ui.notify(errorMessage(err), "error");
+      }
     } finally {
       clearInterval(heartbeat ?? 0);
       cleanupProgress();
@@ -298,11 +371,18 @@ export class EventManager {
       this.inflightTracker.reset();
       this.inflightTracker.inflightPromise = null;
 
-      // Re-scan providers so the model registry reflects the new state
-      await this.serverManager.update(pi);
-
-      ctx.ui.setStatus(PROVIDER_NAME, " ");
-      ctx.ui.setStatus(PROVIDER_NAME, undefined);
+      // Re-scan providers so the model registry reflects the new state.
+      // Skipped entirely when the session was replaced mid-load — the
+      // replacement session re-registers providers via its own startup.
+      if (isCurrent()) {
+        try {
+          await this.serverManager.update(pi);
+          ctx.ui.setStatus(PROVIDER_NAME, " ");
+          ctx.ui.setStatus(PROVIDER_NAME, undefined);
+        } catch {
+          // Session went stale between the guard and this await — ignore.
+        }
+      }
     }
   }
 
