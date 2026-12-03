@@ -94,7 +94,10 @@ export class ServersView extends View implements ServersViewHandle {
     const serverTimeout =
       this.controller.options.serverTimeout ??
       ServerTimeoutSettingsItem.defaultValue;
-    const probes = await Promise.all(
+    // Probe servers in parallel — each probe is gated by health first
+    // (see Server.check), so a dead host returns on its own budget without
+    // starving live hosts of the shared DNS thread pool.
+    const probes: string[] = await Promise.all(
       this.controller.options.servers.map(async (server) => {
         const resolver = this.controller.options.authResolver;
         const apiKey = resolver ? await resolver(server) : "placeholder";
@@ -110,7 +113,7 @@ export class ServersView extends View implements ServersViewHandle {
               server.headers,
             ),
         });
-        return ServerDisplay.healthEmoji(client, serverTimeout);
+        return await ServerDisplay.healthEmoji(client, serverTimeout);
       }),
     );
     const items: SettingItem[] = this.controller.options.servers.map(

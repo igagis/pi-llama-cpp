@@ -181,7 +181,11 @@ export class ServerManager {
     const fresh: Server[] = [];
     const seenIds = new Set<string>(); // dedupe repeated providerIds
 
-    // Create all servers in parallel
+    // Probe all servers in parallel. Independence comes from the factory's
+    // health gate, which keeps each host's expensive auth/props probes
+    // (and the shared libuv DNS thread pool) out of the way until the host
+    // proves alive — a dead host returns at the full timeout without
+    // starving live hosts. Order is preserved by Promise.all.
     const serverOptions = await this.findServerOptions();
     const results = await Promise.all(
       serverOptions.map(async (opt) => ({

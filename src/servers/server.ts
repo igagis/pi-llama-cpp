@@ -159,10 +159,15 @@ export abstract class Server {
     client: ApiClient,
     timeout: number,
   ): Promise<ServerStatus> {
-    const [health, auth] = await Promise.allSettled([
-      client.get<number>("/health", timeout, RequestPolicy.Status),
-      client.get(`${ENDPOINT_PREFIX}/models`, timeout),
-    ]);
+    // Health gate first: a dead host fails fast without pinning the shared
+    // libuv DNS thread pool with the auth probe. Parallel across hosts — a
+    // host only reaches the auth probe once it has proved alive.
+    const health = await client
+      .get<number>("/health", timeout, RequestPolicy.Status)
+      .then(
+        (status) => ({ status, error: null }),
+        (err) => ({ status: null, error: err }),
+      );
 
     const classify = (reason: unknown): ServerStatus => {
       if (reason instanceof ApiError && reason.type === "authentication")
@@ -172,9 +177,17 @@ export abstract class Server {
         : ServerStatus.UNREACHABLE;
     };
 
-    if (health.status === "rejected") return classify(health.reason);
-    if (health.value !== 200) return ServerStatus.UNREACHABLE;
-    if (auth.status === "rejected") return classify(auth.reason);
+    if (health.error !== null) return classify(health.error);
+    if (health.status !== 200) return ServerStatus.UNREACHABLE;
+
+    const auth = await client
+      .get(`${ENDPOINT_PREFIX}/models`, timeout)
+      .then(
+        () => null,
+        (err) => err,
+      );
+
+    if (auth !== null) return classify(auth);
 
     return ServerStatus.READY;
   }

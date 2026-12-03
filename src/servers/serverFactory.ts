@@ -73,21 +73,32 @@ export class ServerFactory {
         ),
     });
 
-    const [health, auth, props] = await Promise.allSettled([
-      apiClient.get<number>("/health", timeout, RequestPolicy.Status),
-      apiClient.get<ModelsEndpoint>("/v1/models", timeout),
-      apiClient.get<PropsEndpoint>("/props?autoload=false", timeout),
-    ]);
+    // Phase 1 — cheap health gate. Runs before any auth/props probes, so a
+    // dead host fails fast and never pins the shared libuv DNS thread pool
+    // with the expensive requests. Runs in parallel across hosts, so the
+    // gate itself fits inside the pool.
+    const health = await apiClient
+      .get<number>("/health", timeout, RequestPolicy.Status)
+      .then(
+        () => null,
+        (err) => err,
+      );
 
-    // Health probe
-    if (health.status === "rejected") {
+    if (health !== null) {
       return {
         server: null,
-        status: Server.isTimeout(health.reason)
+        status: Server.isTimeout(health)
           ? ServerStatus.TIMEOUT
           : ServerStatus.UNREACHABLE,
       };
     }
+
+    // Phase 2 — auth + props, full budget, in parallel, only once the
+    // server proves alive.
+    const [auth, props] = await Promise.allSettled([
+      apiClient.get<ModelsEndpoint>("/v1/models", timeout),
+      apiClient.get<PropsEndpoint>("/props?autoload=false", timeout),
+    ]);
 
     // Auth probe (always required)
     if (
